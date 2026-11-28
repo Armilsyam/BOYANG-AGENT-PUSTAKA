@@ -10,6 +10,7 @@ import {
   ExternalLink,
   FileText,
   FileUp,
+  Globe,
   Layers,
   Loader2,
   Plus,
@@ -18,12 +19,16 @@ import {
   ShieldCheck,
   Sparkles,
   Trash2,
+  Upload,
   Wand2,
 } from "lucide-react";
+import ManualJournalStudio from "@/components/ManualJournalStudio";
 import type {
   AttachedCitation,
   DocumentState,
   HumanizeResponse,
+  JournalArticle,
+  UploadedJournalItem,
   VerifiedJournalItem,
 } from "@/lib/types";
 
@@ -87,25 +92,30 @@ export default function BoyangWorkspace() {
   const [citationStyle, setCitationStyle] = useState<"APA" | "IEEE">("APA");
   const [yearFrom, setYearFrom] = useState(2021);
   const [yearTo, setYearTo] = useState(2026);
+  const [journalSourceTab, setJournalSourceTab] = useState<"manual" | "online">("manual");
   const [searchChannel, setSearchChannel] = useState<"openalex" | "oai_pmh" | "both">("both");
   const [minRelevance, setMinRelevance] = useState(0.15);
   const [selectedOaiKeys, setSelectedOaiKeys] = useState<string[]>([]);
   const [customOaiUrl, setCustomOaiUrl] = useState("");
   const [oaiTestResult, setOaiTestResult] = useState<string | null>(null);
 
-  // Humanizer state
+  // Humanizer state (with live real-time preview)
   const [humanizeMode, setHumanizeMode] = useState<"ai-gateway" | "offline">("ai-gateway");
   const [gatewayModel, setGatewayModel] = useState("google/gemini-2.5-flash");
   const [intensity, setIntensity] = useState<"ringan" | "sedang" | "mendalam">("sedang");
   const [selectedParaIdx, setSelectedParaIdx] = useState<number>(0);
+  const [liveAutoParaphrase, setLiveAutoParaphrase] = useState(true);
+  const [liveDraftText, setLiveDraftText] = useState("");
   const [humanizePreview, setHumanizePreview] = useState<HumanizeResponse | null>(null);
   const [editedParaphrase, setEditedParaphrase] = useState("");
 
-  // Search & citation attachment state
+  // Search, uploaded journals & citation attachment state
   const [citeParaIdx, setCiteParaIdx] = useState<number>(0);
   const [customQuery, setCustomQuery] = useState("");
   const [searchResults, setSearchResults] = useState<VerifiedJournalItem[]>([]);
   const [searchWarnings, setSearchWarnings] = useState<string[]>([]);
+  const [uploadedJournals, setUploadedJournals] = useState<UploadedJournalItem[]>([]);
+  const [selectedUploadedId, setSelectedUploadedId] = useState<string | null>(null);
   const [attachedCitations, setAttachedCitations] = useState<AttachedCitation[]>([]);
   const [bibliographyEntries, setBibliographyEntries] = useState<string[]>([]);
 
@@ -156,9 +166,53 @@ export default function BoyangWorkspace() {
   const activeHumanizePara = bodyParagraphs.find((p) => p.index === selectedParaIdx) ?? null;
   const activeCitePara = bodyParagraphs.find((p) => p.index === citeParaIdx) ?? null;
 
+  // Sync live draft text whenever target paragraph changes
+  useEffect(() => {
+    if (activeHumanizePara) {
+      setLiveDraftText(activeHumanizePara.text);
+    }
+  }, [activeHumanizePara?.index, activeHumanizePara?.text]);
+
+  // Live auto-paraphrase preview in Stage 2
+  useEffect(() => {
+    if (!liveAutoParaphrase || activeStage !== "humanize") return;
+    const text = liveDraftText.trim();
+    if (text.length < 15) return;
+
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetch("/api/py/humanize/offline", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text, intensity }),
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as HumanizeResponse;
+        if (!cancelled) {
+          setHumanizePreview(data);
+          setEditedParaphrase(data.humanized_text);
+        }
+      } catch {
+        // Silent background preview
+      }
+    }, 320);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [liveAutoParaphrase, activeStage, liveDraftText, intensity]);
+
   function clearAlerts() {
     setErrorBanner(null);
     setSuccessBanner(null);
+  }
+
+  function handleNotify(kind: "error" | "success", msg: string) {
+    clearAlerts();
+    if (kind === "error") setErrorBanner(msg);
+    else setSuccessBanner(msg);
   }
 
   async function handleUploadMerge() {
@@ -215,7 +269,8 @@ export default function BoyangWorkspace() {
   }
 
   async function handleHumanizeSingle() {
-    if (!activeHumanizePara) return;
+    const sourceText = liveDraftText.trim() || activeHumanizePara?.text || "";
+    if (!sourceText) return;
     clearAlerts();
     setBusyMessage(
       humanizeMode === "ai-gateway"
@@ -227,7 +282,7 @@ export default function BoyangWorkspace() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          text: activeHumanizePara.text,
+          text: sourceText,
           intensity,
           mode: humanizeMode,
           model: gatewayModel,
@@ -257,6 +312,7 @@ export default function BoyangWorkspace() {
           doc_base64: docState.doc_base64,
           paragraph_updates: updates,
           citations: [],
+          new_paragraphs: [],
           cited_articles: attachedCitations.map((c) => c.article),
           style: citationStyle,
           append_bibliography: false,
@@ -266,7 +322,6 @@ export default function BoyangWorkspace() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Gagal memperbarui dokumen.");
       setDocState(data);
-      setHumanizePreview(null);
       setSuccessBanner(
         `Berhasil memperbarui ${updates.length} paragraf dengan menjaga font, ukuran, dan gaya Word asli.`
       );
@@ -363,19 +418,20 @@ export default function BoyangWorkspace() {
     }
   }
 
-  async function handleInsertCitation(item: VerifiedJournalItem) {
+  async function handleInsertCitation(article: JournalArticle) {
     if (!docState || !activeCitePara) return;
     clearAlerts();
     setBusyMessage("Menyisipkan sitasi in-text & memperbarui Daftar Pustaka...");
     try {
-      const nextAttached = [...attachedCitations, { paragraph_index: activeCitePara.index, article: item.article }];
+      const nextAttached = [...attachedCitations, { paragraph_index: activeCitePara.index, article }];
       const res = await fetch("/api/py/docx/apply-export", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           doc_base64: docState.doc_base64,
           paragraph_updates: [],
-          citations: [{ paragraph_index: activeCitePara.index, article: item.article }],
+          citations: [{ paragraph_index: activeCitePara.index, article }],
+          new_paragraphs: [],
           cited_articles: nextAttached.map((c) => c.article),
           style: citationStyle,
           append_bibliography: false,
@@ -387,12 +443,68 @@ export default function BoyangWorkspace() {
       setDocState(data);
       setAttachedCitations(nextAttached);
       setBibliographyEntries(data.bibliography_entries ?? []);
-      setSuccessBanner(`Sitasi dari ${item.article.year} berhasil disisipkan ke Paragraf #${activeCitePara.index + 1}.`);
+      setSuccessBanner(`Sitasi dari ${article.year} berhasil disisipkan ke Paragraf #${activeCitePara.index + 1}.`);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "Gagal menyisipkan sitasi.");
     } finally {
       setBusyMessage(null);
     }
+  }
+
+  async function handleAppendParaphrasedParagraph(text: string, article: JournalArticle) {
+    if (!docState || !text.trim()) return;
+    clearAlerts();
+    setBusyMessage("Menambahkan paragraf terparafrase beserta sitasi ke dokumen Word...");
+    try {
+      const newIdxEstimate = docState.paragraphs.length;
+      const nextAttached = [...attachedCitations, { paragraph_index: newIdxEstimate, article }];
+      const res = await fetch("/api/py/docx/apply-export", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          doc_base64: docState.doc_base64,
+          paragraph_updates: [],
+          citations: [],
+          new_paragraphs: [{ text: text.trim(), article }],
+          cited_articles: nextAttached.map((c) => c.article),
+          style: citationStyle,
+          append_bibliography: false,
+          filename: docState.filename,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Gagal menambahkan paragraf terparafrase.");
+      setDocState(data);
+      setAttachedCitations(nextAttached);
+      setBibliographyEntries(data.bibliography_entries ?? []);
+      setSuccessBanner("Paragraf hasil parafrase + sitasi berhasil ditambahkan ke dokumen Word (.docx).");
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Gagal menambahkan paragraf.");
+    } finally {
+      setBusyMessage(null);
+    }
+  }
+
+  function handleSendOnlineArticleToLiveParaphrase(item: VerifiedJournalItem) {
+    const rawText = item.article.abstract || item.article.title;
+    const sentences = rawText
+      .split(/(?<=[.!?])\s+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 35)
+      .slice(0, 6);
+    const id = `online-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const uploadedItem: UploadedJournalItem = {
+      ...item,
+      id,
+      excerpts: sentences.length > 0 ? sentences : [rawText],
+      file_format: item.article.source_channel,
+      warnings: item.year_valid ? [] : [`Tahun ${item.article.year} di luar 2021–2026.`],
+      source_filename: item.article.journal,
+    };
+    setUploadedJournals((prev) => [uploadedItem, ...prev]);
+    setSelectedUploadedId(id);
+    setJournalSourceTab("manual");
+    setSuccessBanner("Artikel dimuat ke Studio Parafrase Langsung & Sitasi.");
   }
 
   async function handleBuildAndDownload(downloadNow: boolean) {
@@ -412,6 +524,7 @@ export default function BoyangWorkspace() {
           doc_base64: docState.doc_base64,
           paragraph_updates: [],
           citations: [],
+          new_paragraphs: [],
           cited_articles: attachedCitations.map((c) => c.article),
           style: citationStyle,
           append_bibliography: attachedCitations.length > 0,
@@ -450,8 +563,8 @@ export default function BoyangWorkspace() {
 
   const stages: { key: StageKey; step: string; title: string; icon: React.ReactNode }[] = [
     { key: "document", step: "01", title: "Dokumen & Merge", icon: <FileText className="h-4 w-4" /> },
-    { key: "humanize", step: "02", title: "Humanisasi Anti-Plagiat", icon: <Wand2 className="h-4 w-4" /> },
-    { key: "citations", step: "03", title: "Jurnal 2021–2026", icon: <Search className="h-4 w-4" /> },
+    { key: "humanize", step: "02", title: "Humanisasi Live", icon: <Wand2 className="h-4 w-4" /> },
+    { key: "citations", step: "03", title: "Upload & Jurnal", icon: <Search className="h-4 w-4" /> },
     { key: "export", step: "04", title: "Daftar Pustaka & Unduh", icon: <Download className="h-4 w-4" /> },
   ];
 
@@ -474,7 +587,7 @@ export default function BoyangWorkspace() {
                 </span>
               </div>
               <p className="text-xs text-slate-500">
-                Word XML Preserver • Vercel AI Gateway • OpenAlex & OAI-PMH Indonesia
+                Word XML Preserver • Upload Jurnal PDF/BibTeX • Live Paraphrase • OpenAlex & OAI-PMH
               </p>
             </div>
           </div>
@@ -556,14 +669,14 @@ export default function BoyangWorkspace() {
               {bodyParagraphs.length} Paragraf
             </p>
             <p className="mt-0.5 text-[11px] text-slate-400">
-              Siap parafrase di level paragraph.runs
+              Pratinjau parafrase live di paragraph.runs
             </p>
           </div>
 
           <div className="rounded-xl border border-slate-200/80 bg-white p-4 shadow-2xs">
-            <p className="text-xs font-medium text-slate-500">Sitasi Terpasang</p>
+            <p className="text-xs font-medium text-slate-500">Sitasi & Jurnal Manual</p>
             <p className="mt-1 text-base font-bold text-indigo-700">
-              {attachedCitations.length} Referensi
+              {attachedCitations.length} Terpasang / {uploadedJournals.length} Upload
             </p>
             <p className="mt-0.5 text-[11px] text-slate-400">
               Format aktif: {citationStyle === "APA" ? "APA 7th Edition" : "IEEE Numbered"}
@@ -604,11 +717,9 @@ export default function BoyangWorkspace() {
                   >
                     {st.step}
                   </span>
-                  <div>
-                    <div className="flex items-center gap-1.5 text-xs font-semibold">
-                      {st.icon}
-                      <span>{st.title}</span>
-                    </div>
+                  <div className="flex items-center gap-1.5 text-xs font-semibold">
+                    {st.icon}
+                    <span>{st.title}</span>
                   </div>
                 </div>
                 <ChevronRight
@@ -900,25 +1011,42 @@ export default function BoyangWorkspace() {
           </div>
         )}
 
-        {/* STAGE 2: HUMANIZATION & ANTI-PLAGIARISM */}
+        {/* STAGE 2: HUMANIZATION & LIVE PARAPHRASE */}
         {activeStage === "humanize" && (
           <div className="space-y-6">
             {!docState || bodyParagraphs.length === 0 ? (
-              <div className="rounded-2xl border border-slate-200 bg-white p-10 text-center">
+              <div className="rounded-2xl border border-slate-200 bg-white p-10 text-center space-y-3">
                 <p className="text-sm font-semibold text-slate-700">
-                  Muat dokumen terlebih dahulu pada Tahap 1 untuk memarafrasekan paragraf.
+                  Muat dokumen terlebih dahulu pada Tahap 1 untuk memarafrasekan paragraf naskah.
                 </p>
+                <button
+                  type="button"
+                  onClick={() => setActiveStage("document")}
+                  className="inline-flex items-center gap-2 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white"
+                >
+                  Ke Tahap 1: Dokumen & Merge
+                </button>
               </div>
             ) : (
               <div className="grid gap-6 lg:grid-cols-12">
                 <div className="space-y-4 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-2xs lg:col-span-4">
                   <h2 className="text-base font-bold text-slate-900">
-                    Pengaturan Humanisasi
+                    Pengaturan Humanisasi Live
                   </h2>
+
+                  <label className="flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50/60 px-3 py-2.5 text-xs font-semibold text-emerald-900">
+                    <span>Pratinjau Parafrase Langsung</span>
+                    <input
+                      type="checkbox"
+                      checked={liveAutoParaphrase}
+                      onChange={(e) => setLiveAutoParaphrase(e.target.checked)}
+                      className="h-4 w-4 rounded border-emerald-400 text-emerald-600"
+                    />
+                  </label>
 
                   <div>
                     <label className="mb-1 block text-xs font-semibold text-slate-700">
-                      Mesin Parafrase
+                      Mesin Parafrase (Tombol AI)
                     </label>
                     <select
                       value={humanizeMode}
@@ -981,7 +1109,6 @@ export default function BoyangWorkspace() {
                       value={selectedParaIdx}
                       onChange={(e) => {
                         setSelectedParaIdx(Number(e.target.value));
-                        setHumanizePreview(null);
                       }}
                       className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
                     >
@@ -1001,7 +1128,7 @@ export default function BoyangWorkspace() {
                       className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-40"
                     >
                       <Wand2 className="h-4 w-4" />
-                      Generate Parafrase
+                      Parafrase via AI Gateway
                     </button>
                     <button
                       type="button"
@@ -1018,7 +1145,7 @@ export default function BoyangWorkspace() {
                 <div className="space-y-4 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-2xs lg:col-span-8">
                   <div className="flex items-center justify-between">
                     <h3 className="text-base font-bold text-slate-900">
-                      Komparasi Teks & Skor Anti-Plagiat
+                      Komparasi Teks Langsung & Skor Anti-Plagiat
                     </h3>
                     {activeHumanizePara && (
                       <span className="rounded-md bg-slate-100 px-2.5 py-1 font-mono text-xs text-slate-600">
@@ -1027,16 +1154,41 @@ export default function BoyangWorkspace() {
                     )}
                   </div>
 
-                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
-                    <p className="mb-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                      Teks Asli
-                    </p>
-                    <p className="text-sm leading-relaxed text-slate-700">
-                      {activeHumanizePara?.text}
-                    </p>
+                  <div className="grid gap-4 lg:grid-cols-2">
+                    <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
+                      <label className="mb-1.5 block text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                        Teks Asli (Dapat Diedit untuk Uji Langsung)
+                      </label>
+                      <textarea
+                        rows={6}
+                        value={liveDraftText}
+                        onChange={(e) => setLiveDraftText(e.target.value)}
+                        className="w-full rounded-lg border border-slate-200 bg-white p-2.5 text-sm leading-relaxed text-slate-800 focus:border-indigo-400 focus:outline-none"
+                      />
+                    </div>
+
+                    <div className="rounded-xl border border-indigo-200 bg-indigo-50/30 p-4">
+                      <div className="mb-1.5 flex items-center justify-between">
+                        <label className="text-[11px] font-bold uppercase tracking-wider text-indigo-700">
+                          Pratinjau Parafrase Langsung
+                        </label>
+                        {humanizePreview && (
+                          <span className="font-mono text-[10px] text-slate-500">
+                            {humanizePreview.engine}
+                          </span>
+                        )}
+                      </div>
+                      <textarea
+                        rows={6}
+                        value={editedParaphrase}
+                        onChange={(e) => setEditedParaphrase(e.target.value)}
+                        placeholder="Hasil parafrase akan muncul secara langsung..."
+                        className="w-full rounded-lg border border-indigo-200 bg-white p-2.5 text-sm leading-relaxed focus:border-indigo-500 focus:outline-none"
+                      />
+                    </div>
                   </div>
 
-                  {humanizePreview ? (
+                  {humanizePreview && (
                     <>
                       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                         <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3">
@@ -1065,23 +1217,7 @@ export default function BoyangWorkspace() {
                         </div>
                       </div>
 
-                      <div>
-                        <div className="mb-1.5 flex items-center justify-between">
-                          <label className="text-xs font-bold uppercase tracking-wider text-indigo-700">
-                            Hasil Parafrase (Dapat Disunting)
-                          </label>
-                          <span className="font-mono text-[11px] text-slate-500">
-                            {humanizePreview.engine}
-                          </span>
-                        </div>
-                        <textarea
-                          rows={5}
-                          value={editedParaphrase}
-                          onChange={(e) => setEditedParaphrase(e.target.value)}
-                          className="w-full rounded-xl border border-indigo-300 bg-white p-3.5 text-sm leading-relaxed focus:border-indigo-500 focus:outline-none"
-                        />
-                        <p className="mt-1 text-xs text-slate-500">{humanizePreview.notes}</p>
-                      </div>
+                      <p className="text-xs text-slate-500">{humanizePreview.notes}</p>
 
                       <button
                         type="button"
@@ -1097,10 +1233,6 @@ export default function BoyangWorkspace() {
                         Terapkan ke Dokumen (Jaga XML `paragraph.runs`)
                       </button>
                     </>
-                  ) : (
-                    <div className="rounded-xl border border-dashed border-slate-300 p-8 text-center text-xs text-slate-500">
-                      Klik &ldquo;Generate Parafrase&rdquo; untuk melihat perbandingan teks dan metrik kemiripan anti-plagiat.
-                    </div>
                   )}
                 </div>
               </div>
@@ -1108,274 +1240,344 @@ export default function BoyangWorkspace() {
           </div>
         )}
 
-        {/* STAGE 3: JOURNALS 2021-2026 & ABSTRACT VERIFIER */}
+        {/* STAGE 3: MANUAL UPLOAD + ONLINE JOURNALS 2021-2026 */}
         {activeStage === "citations" && (
-          <div className="grid gap-6 lg:grid-cols-12">
-            <div className="space-y-4 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-2xs lg:col-span-4">
-              <h2 className="text-base font-bold text-slate-900">
-                Filter Riset Jurnal (2021–2026)
-              </h2>
-
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-slate-700">
-                  Jalur Pencarian
-                </label>
-                <select
-                  value={searchChannel}
-                  onChange={(e) =>
-                    setSearchChannel(e.target.value as "openalex" | "oai_pmh" | "both")
-                  }
-                  className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
-                >
-                  <option value="both">Keduanya (OpenAlex + OAI-PMH Indonesia)</option>
-                  <option value="openalex">OpenAlex API (Internasional & SINTA Terindeks)</option>
-                  <option value="oai_pmh">OAI-PMH (Langsung Server OJS Indonesia)</option>
-                </select>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-700">
-                    Dari Tahun
-                  </label>
-                  <input
-                    type="number"
-                    min={2021}
-                    max={2026}
-                    value={yearFrom}
-                    onChange={(e) => setYearFrom(Math.max(2021, Math.min(2026, Number(e.target.value))))}
-                    className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
-                  />
+          <div className="space-y-5">
+            {/* Sub-header: Target paragraph selector + source switcher */}
+            <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-2xs space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="inline-flex rounded-xl bg-slate-100 p-1 ring-1 ring-slate-200">
+                  <button
+                    type="button"
+                    onClick={() => setJournalSourceTab("manual")}
+                    className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition ${
+                      journalSourceTab === "manual"
+                        ? "bg-white text-slate-900 shadow-xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    <Upload className="h-3.5 w-3.5 text-indigo-600" />
+                    Upload Jurnal Manual (.pdf, .docx, .bib, .ris)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setJournalSourceTab("online")}
+                    className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition ${
+                      journalSourceTab === "online"
+                        ? "bg-white text-slate-900 shadow-xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    <Globe className="h-3.5 w-3.5 text-emerald-600" />
+                    Cari Online (OpenAlex & OAI-PMH Indonesia)
+                  </button>
                 </div>
-                <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-700">
-                    Sampai Tahun
-                  </label>
-                  <input
-                    type="number"
-                    min={2021}
-                    max={2026}
-                    value={yearTo}
-                    onChange={(e) => setYearTo(Math.max(2021, Math.min(2026, Number(e.target.value))))}
-                    className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-slate-700">
-                  Ambang Relevansi Abstrak ({Math.round(minRelevance * 100)}%)
-                </label>
-                <input
-                  type="range"
-                  min={0.05}
-                  max={0.5}
-                  step={0.05}
-                  value={minRelevance}
-                  onChange={(e) => setMinRelevance(Number(e.target.value))}
-                  className="w-full"
-                />
-              </div>
-
-              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2.5">
-                <p className="text-xs font-bold text-slate-700">Portal OAI-PMH OJS Indonesia</p>
-                <div className="max-h-36 space-y-1.5 overflow-y-auto">
-                  {Object.keys(oaiPresets).map((label) => (
-                    <label key={label} className="flex items-start gap-2 text-xs text-slate-600">
-                      <input
-                        type="checkbox"
-                        checked={selectedOaiKeys.includes(label)}
-                        onChange={(e) => {
-                          setSelectedOaiKeys((prev) =>
-                            e.target.checked ? [...prev, label] : prev.filter((x) => x !== label)
-                          );
-                        }}
-                        className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300"
-                      />
-                      <span>{label}</span>
-                    </label>
-                  ))}
-                </div>
-                <input
-                  type="url"
-                  value={customOaiUrl}
-                  onChange={(e) => setCustomOaiUrl(e.target.value)}
-                  placeholder="URL /oai OJS kustom (opsional)"
-                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
-                />
-                <button
-                  type="button"
-                  onClick={handleTestOaiEndpoint}
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
-                >
-                  Uji Koneksi OAI-PMH (Identify)
-                </button>
-                {oaiTestResult && (
-                  <p className="text-[11px] font-medium text-indigo-700">{oaiTestResult}</p>
-                )}
-              </div>
-            </div>
-
-            <div className="space-y-4 lg:col-span-8">
-              <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-2xs space-y-4">
-                <h3 className="text-base font-bold text-slate-900">
-                  Target Klaim Paragraf & Pencarian Referensi
-                </h3>
 
                 {bodyParagraphs.length > 0 && (
-                  <div>
-                    <label className="mb-1 block text-xs font-semibold text-slate-700">
-                      Paragraf Tujuan Sitasi
-                    </label>
+                  <div className="flex items-center gap-2 text-xs">
+                    <span className="font-semibold text-slate-600">Target Paragraf:</span>
                     <select
                       value={citeParaIdx}
                       onChange={(e) => setCiteParaIdx(Number(e.target.value))}
-                      className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+                      className="max-w-md rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
                     >
                       {bodyParagraphs.map((p) => (
                         <option key={p.index} value={p.index}>
-                          Paragraf #{p.index + 1}: {p.text.slice(0, 85)}...
+                          Paragraf #{p.index + 1}: {p.text.slice(0, 60)}...
                         </option>
                       ))}
                     </select>
                   </div>
                 )}
-
-                {activeCitePara && (
-                  <div className="rounded-xl border border-indigo-100 bg-indigo-50/50 p-3.5 text-xs leading-relaxed text-slate-700">
-                    <span className="font-bold text-indigo-900">Klaim aktif: </span>
-                    {activeCitePara.text}
-                  </div>
-                )}
-
-                <div className="flex flex-col gap-2.5 sm:flex-row">
-                  <input
-                    type="text"
-                    value={customQuery}
-                    onChange={(e) => setCustomQuery(e.target.value)}
-                    placeholder="Kata kunci topik (kosongkan untuk memakai inti kalimat klaim)"
-                    className="flex-1 rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-indigo-500 focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    disabled={Boolean(busyMessage)}
-                    onClick={handleSearchJournals}
-                    className="inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 px-5 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-40"
-                  >
-                    <Search className="h-4 w-4" />
-                    Cari & Verifikasi
-                  </button>
-                </div>
-
-                {searchWarnings.length > 0 && (
-                  <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
-                    {searchWarnings.map((w, idx) => (
-                      <div key={idx}>• {w}</div>
-                    ))}
-                  </div>
-                )}
               </div>
 
-              {searchResults.length > 0 && (
-                <div className="space-y-3">
-                  {searchResults.map((item, idx) => {
-                    const art = item.article;
-                    const citPreview = formatCitationClientPreview(
-                      art.authors,
-                      art.year,
-                      art.journal,
-                      citationStyle,
-                      attachedCitations.length + 1
-                    );
-                    const scorePct = Math.round(item.relevance_score * 100);
-                    return (
-                      <article
-                        key={`${art.doi || art.title}-${idx}`}
-                        className="rounded-2xl border border-slate-200/90 bg-white p-5 shadow-2xs transition hover:border-slate-300"
-                      >
-                        <div className="flex flex-wrap items-start justify-between gap-3">
-                          <div className="space-y-1">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span
-                                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
-                                  item.is_relevant
-                                    ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200"
-                                    : "bg-amber-50 text-amber-700 ring-1 ring-amber-200"
-                                }`}
-                              >
-                                {item.is_relevant ? "Terverifikasi" : "Relevansi Rendah"}
-                              </span>
-                              <span className="rounded-full bg-slate-100 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-slate-700">
-                                {art.year}
-                              </span>
-                              <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-700">
-                                {art.source_channel}
-                              </span>
-                              <span className="font-mono text-[11px] font-semibold text-slate-600">
-                                Skor Abstrak: {scorePct}%
-                              </span>
-                            </div>
-                            <h4 className="text-sm font-bold leading-snug text-slate-900">
-                              {art.title}
-                            </h4>
-                            <p className="text-xs text-slate-500">
-                              {art.authors.slice(0, 4).join(", ") || "Anonim"} •{" "}
-                              <span className="font-medium text-slate-700">{art.journal}</span>
-                            </p>
-                          </div>
-
-                          <div className="flex items-center gap-2">
-                            {(art.doi || art.url) && (
-                              <a
-                                href={art.doi || art.url}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
-                              >
-                                <ExternalLink className="h-3.5 w-3.5" />
-                                Sumber
-                              </a>
-                            )}
-                            <button
-                              type="button"
-                              disabled={!docState || !activeCitePara || Boolean(busyMessage)}
-                              onClick={() => handleInsertCitation(item)}
-                              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-40"
-                            >
-                              <Plus className="h-3.5 w-3.5" />
-                              Sisipkan {citPreview}
-                            </button>
-                          </div>
-                        </div>
-
-                        <p className="mt-2 text-xs text-slate-600">{item.reason}</p>
-
-                        <details className="mt-2.5 rounded-xl bg-slate-50 p-3 text-xs text-slate-600">
-                          <summary className="cursor-pointer font-semibold text-slate-700">
-                            Lihat Abstrak & Istilah Cocok ({item.matched_terms.length})
-                          </summary>
-                          <p className="mt-2 leading-relaxed">
-                            {art.abstract || "Abstrak tidak tersedia dalam metadata sumber."}
-                          </p>
-                          {item.matched_terms.length > 0 && (
-                            <div className="mt-2 flex flex-wrap gap-1.5">
-                              {item.matched_terms.slice(0, 12).map((term) => (
-                                <span
-                                  key={term}
-                                  className="rounded bg-white px-2 py-0.5 font-mono text-[10px] text-slate-600 ring-1 ring-slate-200"
-                                >
-                                  {term}
-                                </span>
-                              ))}
-                            </div>
-                          )}
-                        </details>
-                      </article>
-                    );
-                  })}
+              {activeCitePara && (
+                <div className="rounded-xl border border-indigo-100 bg-indigo-50/50 p-3 text-xs leading-relaxed text-slate-700">
+                  <span className="font-bold text-indigo-900">
+                    Klaim Paragraf #{activeCitePara.index + 1}:{" "}
+                  </span>
+                  {activeCitePara.text}
                 </div>
               )}
             </div>
+
+            {journalSourceTab === "manual" ? (
+              <ManualJournalStudio
+                docLoaded={Boolean(docState)}
+                activeCitePara={activeCitePara}
+                citationStyle={citationStyle}
+                nextCitationNumber={attachedCitations.length + 1}
+                yearFrom={yearFrom}
+                yearTo={yearTo}
+                minRelevance={minRelevance}
+                intensity={intensity}
+                humanizeMode={humanizeMode}
+                gatewayModel={gatewayModel}
+                uploadedJournals={uploadedJournals}
+                setUploadedJournals={setUploadedJournals}
+                selectedJournalId={selectedUploadedId}
+                setSelectedJournalId={setSelectedUploadedId}
+                formatCitationPreview={formatCitationClientPreview}
+                onInsertCitationOnly={handleInsertCitation}
+                onAppendParaphrasedParagraph={handleAppendParaphrasedParagraph}
+                onNotify={handleNotify}
+              />
+            ) : (
+              <div className="grid gap-6 lg:grid-cols-12">
+                <div className="space-y-4 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-2xs lg:col-span-4">
+                  <h2 className="text-base font-bold text-slate-900">
+                    Filter Riset Jurnal (2021–2026)
+                  </h2>
+
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-slate-700">
+                      Jalur Pencarian
+                    </label>
+                    <select
+                      value={searchChannel}
+                      onChange={(e) =>
+                        setSearchChannel(e.target.value as "openalex" | "oai_pmh" | "both")
+                      }
+                      className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+                    >
+                      <option value="both">Keduanya (OpenAlex + OAI-PMH Indonesia)</option>
+                      <option value="openalex">OpenAlex API (Internasional & SINTA Terindeks)</option>
+                      <option value="oai_pmh">OAI-PMH (Langsung Server OJS Indonesia)</option>
+                    </select>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="mb-1 block text-xs font-semibold text-slate-700">
+                        Dari Tahun
+                      </label>
+                      <input
+                        type="number"
+                        min={2021}
+                        max={2026}
+                        value={yearFrom}
+                        onChange={(e) =>
+                          setYearFrom(Math.max(2021, Math.min(2026, Number(e.target.value))))
+                        }
+                        className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-semibold text-slate-700">
+                        Sampai Tahun
+                      </label>
+                      <input
+                        type="number"
+                        min={2021}
+                        max={2026}
+                        value={yearTo}
+                        onChange={(e) =>
+                          setYearTo(Math.max(2021, Math.min(2026, Number(e.target.value))))
+                        }
+                        className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-slate-700">
+                      Ambang Relevansi Abstrak ({Math.round(minRelevance * 100)}%)
+                    </label>
+                    <input
+                      type="range"
+                      min={0.05}
+                      max={0.5}
+                      step={0.05}
+                      value={minRelevance}
+                      onChange={(e) => setMinRelevance(Number(e.target.value))}
+                      className="w-full"
+                    />
+                  </div>
+
+                  <div className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5">
+                    <p className="text-xs font-bold text-slate-700">Portal OAI-PMH OJS Indonesia</p>
+                    <div className="max-h-36 space-y-1.5 overflow-y-auto">
+                      {Object.keys(oaiPresets).map((label) => (
+                        <label key={label} className="flex items-start gap-2 text-xs text-slate-600">
+                          <input
+                            type="checkbox"
+                            checked={selectedOaiKeys.includes(label)}
+                            onChange={(e) => {
+                              setSelectedOaiKeys((prev) =>
+                                e.target.checked
+                                  ? [...prev, label]
+                                  : prev.filter((x) => x !== label)
+                              );
+                            }}
+                            className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300"
+                          />
+                          <span>{label}</span>
+                        </label>
+                      ))}
+                    </div>
+                    <input
+                      type="url"
+                      value={customOaiUrl}
+                      onChange={(e) => setCustomOaiUrl(e.target.value)}
+                      placeholder="URL /oai OJS kustom (opsional)"
+                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleTestOaiEndpoint}
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                    >
+                      Uji Koneksi OAI-PMH (Identify)
+                    </button>
+                    {oaiTestResult && (
+                      <p className="text-[11px] font-medium text-indigo-700">{oaiTestResult}</p>
+                    )}
+                  </div>
+                </div>
+
+                <div className="space-y-4 lg:col-span-8">
+                  <div className="space-y-4 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-2xs">
+                    <h3 className="text-base font-bold text-slate-900">
+                      Pencarian Jurnal OpenAlex & OAI-PMH
+                    </h3>
+                    <div className="flex flex-col gap-2.5 sm:flex-row">
+                      <input
+                        type="text"
+                        value={customQuery}
+                        onChange={(e) => setCustomQuery(e.target.value)}
+                        placeholder="Kata kunci topik (kosongkan untuk memakai inti kalimat klaim)"
+                        className="flex-1 rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-indigo-500 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={Boolean(busyMessage)}
+                        onClick={handleSearchJournals}
+                        className="inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 px-5 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-40"
+                      >
+                        <Search className="h-4 w-4" />
+                        Cari & Verifikasi
+                      </button>
+                    </div>
+
+                    {searchWarnings.length > 0 && (
+                      <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
+                        {searchWarnings.map((w, idx) => (
+                          <div key={idx}>• {w}</div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {searchResults.length > 0 && (
+                    <div className="space-y-3">
+                      {searchResults.map((item, idx) => {
+                        const art = item.article;
+                        const citPreview = formatCitationClientPreview(
+                          art.authors,
+                          art.year,
+                          art.journal,
+                          citationStyle,
+                          attachedCitations.length + 1
+                        );
+                        const scorePct = Math.round(item.relevance_score * 100);
+                        return (
+                          <article
+                            key={`${art.doi || art.title}-${idx}`}
+                            className="rounded-2xl border border-slate-200/90 bg-white p-5 shadow-2xs transition hover:border-slate-300"
+                          >
+                            <div className="flex flex-wrap items-start justify-between gap-3">
+                              <div className="space-y-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span
+                                    className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                                      item.is_relevant
+                                        ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200"
+                                        : "bg-amber-50 text-amber-700 ring-1 ring-amber-200"
+                                    }`}
+                                  >
+                                    {item.is_relevant ? "Terverifikasi" : "Relevansi Rendah"}
+                                  </span>
+                                  <span className="rounded-full bg-slate-100 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-slate-700">
+                                    {art.year}
+                                  </span>
+                                  <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-700">
+                                    {art.source_channel}
+                                  </span>
+                                  <span className="font-mono text-[11px] font-semibold text-slate-600">
+                                    Skor Abstrak: {scorePct}%
+                                  </span>
+                                </div>
+                                <h4 className="text-sm font-bold leading-snug text-slate-900">
+                                  {art.title}
+                                </h4>
+                                <p className="text-xs text-slate-500">
+                                  {art.authors.slice(0, 4).join(", ") || "Anonim"} •{" "}
+                                  <span className="font-medium text-slate-700">{art.journal}</span>
+                                </p>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-2">
+                                {(art.doi || art.url) && (
+                                  <a
+                                    href={art.doi || art.url}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                                  >
+                                    <ExternalLink className="h-3.5 w-3.5" />
+                                    Sumber
+                                  </a>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => handleSendOnlineArticleToLiveParaphrase(item)}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-100"
+                                >
+                                  <Wand2 className="h-3.5 w-3.5" />
+                                  Parafrase Live
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={!docState || !activeCitePara || Boolean(busyMessage)}
+                                  onClick={() => handleInsertCitation(art)}
+                                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-40"
+                                >
+                                  <Plus className="h-3.5 w-3.5" />
+                                  Sisipkan {citPreview}
+                                </button>
+                              </div>
+                            </div>
+
+                            <p className="mt-2 text-xs text-slate-600">{item.reason}</p>
+
+                            <details className="mt-2.5 rounded-xl bg-slate-50 p-3 text-xs text-slate-600">
+                              <summary className="cursor-pointer font-semibold text-slate-700">
+                                Lihat Abstrak & Istilah Cocok ({item.matched_terms.length})
+                              </summary>
+                              <p className="mt-2 leading-relaxed">
+                                {art.abstract || "Abstrak tidak tersedia dalam metadata sumber."}
+                              </p>
+                              {item.matched_terms.length > 0 && (
+                                <div className="mt-2 flex flex-wrap gap-1.5">
+                                  {item.matched_terms.slice(0, 12).map((term) => (
+                                    <span
+                                      key={term}
+                                      className="rounded bg-white px-2 py-0.5 font-mono text-[10px] text-slate-600 ring-1 ring-slate-200"
+                                    >
+                                      {term}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </details>
+                          </article>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -1404,7 +1606,8 @@ export default function BoyangWorkspace() {
 
               {bibliographyEntries.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-slate-300 p-6 text-center text-xs text-slate-500">
-                  Belum ada sitasi yang disisipkan. Gunakan Tahap 3 untuk menyisipkan sitasi jurnal 2021–2026.
+                  Belum ada sitasi yang disisipkan. Gunakan Tahap 3 (Upload Manual atau Cari Online)
+                  untuk menyisipkan referensi jurnal.
                 </div>
               ) : (
                 <ul className="space-y-2.5">

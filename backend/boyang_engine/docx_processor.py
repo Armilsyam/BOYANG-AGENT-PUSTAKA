@@ -326,3 +326,39 @@ def append_bibliography_section(
         run.font.size = Pt(body_size)
 
     return len(clean_entries)
+
+
+def append_body_paragraph_preserving_style(
+    doc: DocxDocument,
+    text: str,
+    insert_before_bibliography: bool = True,
+) -> int:
+    """
+    Tambahkan paragraf baru dengan menjaga font dan ukuran dominan dokumen asli.
+    Jika bagian Daftar Pustaka sudah ada dan insert_before_bibliography=True,
+    paragraf disisipkan tepat sebelum judul Daftar Pustaka.
+    """
+    clean_text = re.sub(r"\s+", " ", text).strip()
+    if not clean_text:
+        raise ValueError("Teks paragraf baru tidak boleh kosong.")
+
+    body_font, body_size = _infer_document_body_font(doc)
+    bib_idx = _find_bibliography_heading_index(doc) if insert_before_bibliography else None
+
+    if bib_idx is not None and 0 <= bib_idx < len(doc.paragraphs):
+        anchor_para = doc.paragraphs[bib_idx]
+        new_para = anchor_para.insert_paragraph_before()
+    else:
+        new_para = doc.add_paragraph()
+
+    new_para.paragraph_format.line_spacing = 1.5
+    new_para.paragraph_format.space_after = Pt(6)
+    run = new_para.add_run(clean_text)
+    run.font.name = body_font
+    run.font.size = Pt(body_size)
+
+    for idx, p in enumerate(doc.paragraphs):
+        if p._p is new_para._p:
+            return idx
+    return len(doc.paragraphs) - 1
+

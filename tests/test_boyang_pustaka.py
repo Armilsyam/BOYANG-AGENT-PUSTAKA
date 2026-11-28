@@ -442,3 +442,152 @@ def test_fastapi_backend_endpoints_and_docx_export(monkeypatch) -> None:
     assert "Daftar Pustaka" in final_text
 
 
+def _build_minimal_pdf_bytes(lines: list[str], title: str = "", author: str = "") -> bytes:
+    """Bangun file PDF valid minimal berisi teks untuk uji parser upload PDF."""
+    import io
+    from pypdf import PdfWriter
+
+    content_cmds = ["BT", "/F1 12 Tf", "50 750 Td", "16 TL"]
+    for idx, ln in enumerate(lines):
+        escaped = ln.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        if idx == 0:
+            content_cmds.append(f"({escaped}) Tj")
+        else:
+            content_cmds.append(f"T* ({escaped}) Tj")
+    content_cmds.append("ET")
+    stream_data = "\n".join(content_cmds).encode("latin-1", errors="ignore")
+
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=595, height=842)
+
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+    font_dict = DictionaryObject(
+        {
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        }
+    )
+    font_ref = writer._add_object(font_dict)
+    page[NameObject("/Resources")] = DictionaryObject(
+        {NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref})}
+    )
+    stream_obj = DecodedStreamObject()
+    stream_obj.set_data(stream_data)
+    page[NameObject("/Contents")] = writer._add_object(stream_obj)
+
+    meta = {}
+    if title:
+        meta["/Title"] = title
+    if author:
+        meta["/Author"] = author
+    if meta:
+        writer.add_metadata(meta)
+
+    buf = io.BytesIO()
+    writer.write(buf)
+    return buf.getvalue()
+
+
+def test_manual_journal_upload_pdf_bibtex_ris_and_append_paragraph() -> None:
+    from fastapi.testclient import TestClient
+
+    backend_dir = ROOT_DIR / "backend"
+    if str(backend_dir) not in sys.path:
+        sys.path.insert(0, str(backend_dir))
+
+    import main as backend_main
+    from boyang_engine.manual_journal import parse_uploaded_journal
+
+    pdf_bytes = _build_minimal_pdf_bytes(
+        lines=[
+            "Pembelajaran Adaptif Berbasis AI di Indonesia",
+            "Jurnal Teknologi Pendidikan Indonesia Vol. 9 No. 2 (2025) pp. 45-58",
+            "DOI: 10.5555/jtpi.2025.092",
+            "ABSTRACT",
+            "Penelitian ini bertujuan untuk mengevaluasi efektivitas pembelajaran adaptif berbasis kecerdasan buatan pada mahasiswa secara signifikan.",
+        ],
+        title="Pembelajaran Adaptif Berbasis AI di Indonesia",
+        author="Siti Rahmawati; Budi Santoso",
+    )
+
+    parsed_pdf = parse_uploaded_journal("jurnal_ai_2025.pdf", pdf_bytes)
+    assert len(parsed_pdf) == 1
+    assert parsed_pdf[0].year_valid is True
+    assert parsed_pdf[0].article.year == 2025
+    assert parsed_pdf[0].article.authors == ["Siti Rahmawati", "Budi Santoso"]
+    assert parsed_pdf[0].article.doi == "https://doi.org/10.5555/jtpi.2025.092"
+    assert len(parsed_pdf[0].excerpts) >= 1
+
+    bib_bytes = (
+        "@article{putra2024,\n"
+        "  title={Adaptive Learning Analytics in Higher Education},\n"
+        "  author={Rakha Putra and Dina Lestari},\n"
+        "  journal={Journal of Learning Systems},\n"
+        "  year={2024},\n"
+        "  volume={12},\n"
+        "  number={3},\n"
+        "  pages={101--115},\n"
+        "  doi={10.1000/jls.2024.12},\n"
+        "  abstract={Adaptive learning analytics improves student feedback and retention.}\n"
+        "}"
+    ).encode("utf-8")
+    parsed_bib = parse_uploaded_journal("refs.bib", bib_bytes)
+    assert len(parsed_bib) == 1
+    assert parsed_bib[0].article.year == 2024
+    assert parsed_bib[0].article.pages == "101-115"
+
+    client = TestClient(backend_main.app)
+    up_resp = client.post(
+        "/api/py/journals/upload",
+        files={"files": ("jurnal_ai_2025.pdf", pdf_bytes, "application/pdf")},
+        data={
+            "claim_text": "Efektivitas pembelajaran adaptif berbasis kecerdasan buatan pada mahasiswa",
+            "min_relevance": "0.10",
+        },
+    )
+    assert up_resp.status_code == 200
+    up_data = up_resp.json()
+    assert up_data["count"] == 1
+    assert up_data["items"][0]["year_valid"] is True
+    assert up_data["items"][0]["relevance_score"] > 0.1
+
+    created = client.post(
+        "/api/py/docx/from-text",
+        json={
+            "title": "Naskah Uji Upload Manual",
+            "text": "Paragraf pembuka penelitian akademik.",
+            "font_name": "Georgia",
+            "font_size_pt": 12,
+        },
+    ).json()
+
+    exported = client.post(
+        "/api/py/docx/apply-export",
+        json={
+            "doc_base64": created["doc_base64"],
+            "new_paragraphs": [
+                {
+                    "text": "Kajian ini diarahkan untuk mengevaluasi efektivitas pembelajaran adaptif berbasis kecerdasan buatan pada mahasiswa.",
+                    "article": up_data["items"][0]["article"],
+                }
+            ],
+            "style": "APA",
+            "append_bibliography": True,
+            "filename": "hasil_manual.docx",
+        },
+    )
+    assert exported.status_code == 200
+    exp_json = exported.json()
+    final_doc = load_docx(exported.json()["doc_base64"].encode("ascii")) if False else None
+    import base64
+
+    reloaded = load_docx(base64.b64decode(exp_json["doc_base64"]))
+    full_text = "\n".join(p.text for p in reloaded.paragraphs)
+    assert "(Rahmawati & Santoso, 2025)." in full_text
+    assert "Daftar Pustaka" in full_text
+    assert final_doc is None
+
+
+

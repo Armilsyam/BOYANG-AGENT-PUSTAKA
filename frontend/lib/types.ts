@@ -66,3 +66,12 @@ export interface AttachedCitation {
   paragraph_index: number;
   article: JournalArticle;
 }
+
+export interface UploadedJournalItem extends VerifiedJournalItem {
+  id: string;
+  excerpts: string[];
+  file_format: string;
+  warnings: string[];
+  source_filename: string;
+}
+

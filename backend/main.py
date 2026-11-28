@@ -22,6 +22,7 @@ if str(BACKEND_DIR) not in sys.path:
 from boyang_engine.docx_processor import (
     _infer_document_body_font,
     append_bibliography_section,
+    append_body_paragraph_preserving_style,
     create_docx_from_text,
     document_to_bytes,
     extract_paragraphs,
@@ -31,6 +32,7 @@ from boyang_engine.docx_processor import (
     replace_paragraph_text_preserving_runs,
 )
 from boyang_engine.humanizer import compute_similarity_metrics, humanize_paragraph
+from boyang_engine.manual_journal import parse_uploaded_journal
 from boyang_engine.openalex_api import (
     DEFAULT_INDONESIAN_OAI_ENDPOINTS,
     MAX_YEAR,
@@ -44,6 +46,7 @@ from boyang_engine.verifier import (
     build_bibliography,
     format_in_text_citation,
     verify_articles_against_claim,
+    verify_single_article,
 )
 
 MAX_DOC_BYTES = 3_200_000  # Menjaga margin aman di bawah batas payload 4.5 MB Vercel Function
@@ -137,10 +140,24 @@ class CitationInsertItem(BaseModel):
     article: dict[str, Any]
 
 
+class NewParagraphItem(BaseModel):
+    text: str
+    article: dict[str, Any] | None = None
+
+
+class ManualVerifyRequest(BaseModel):
+    article: dict[str, Any]
+    claim_text: str = ""
+    min_relevance: float = Field(default=0.15, ge=0.0, le=1.0)
+    year_from: int = MIN_YEAR
+    year_to: int = MAX_YEAR
+
+
 class ApplyExportRequest(BaseModel):
     doc_base64: str
     paragraph_updates: list[ParagraphUpdateItem] = Field(default_factory=list)
     citations: list[CitationInsertItem] = Field(default_factory=list)
+    new_paragraphs: list[NewParagraphItem] = Field(default_factory=list)
     cited_articles: list[dict[str, Any]] = Field(default_factory=list)
     style: str = "APA"
     append_bibliography: bool = True
@@ -273,6 +290,88 @@ def oai_identify_endpoint(payload: OaiIdentifyRequest) -> dict[str, str]:
         raise HTTPException(status_code=502, detail=f"Gagal menghubungi endpoint OAI-PMH: {exc}") from exc
 
 
+@app.post("/api/py/journals/upload")
+async def upload_manual_journals_endpoint(
+    files: list[UploadFile] = File(...),
+    claim_text: str = Form(default=""),
+    min_relevance: float = Form(default=0.15),
+    year_from: int = Form(default=MIN_YEAR),
+    year_to: int = Form(default=MAX_YEAR),
+) -> dict[str, Any]:
+    if not files:
+        raise HTTPException(status_code=400, detail="Minimal satu file jurnal diperlukan.")
+
+    low_year, high_year = clamp_year_range(year_from, year_to)
+    parsed_items: list[dict[str, Any]] = []
+    total_size = 0
+
+    for item in files:
+        content = await item.read()
+        total_size += len(content)
+        if total_size > MAX_DOC_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail="Total ukuran file jurnal melebihi batas 3.2 MB untuk pemrosesan serverless.",
+            )
+        try:
+            entries = parse_uploaded_journal(item.filename or "jurnal.txt", content)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Gagal membaca file jurnal '{item.filename}': {exc}",
+            ) from exc
+
+        for parsed in entries:
+            target_claim = claim_text.strip() or parsed.article.title
+            ver = verify_single_article(
+                claim_text=target_claim,
+                article=parsed.article,
+                min_score=min_relevance,
+                year_from=low_year,
+                year_to=high_year,
+            )
+            parsed_items.append(
+                {
+                    "article": parsed.article.to_dict(),
+                    "excerpts": parsed.excerpts,
+                    "file_format": parsed.file_format,
+                    "warnings": parsed.warnings,
+                    "relevance_score": ver.relevance_score,
+                    "matched_terms": ver.matched_terms,
+                    "year_valid": ver.year_valid,
+                    "is_relevant": ver.is_relevant,
+                    "reason": ver.reason,
+                    "in_text_apa": format_in_text_citation(parsed.article, style="APA"),
+                    "source_filename": item.filename or "jurnal",
+                }
+            )
+
+    return {"count": len(parsed_items), "items": parsed_items}
+
+
+@app.post("/api/py/journals/verify-manual")
+def verify_manual_journal_endpoint(payload: ManualVerifyRequest) -> dict[str, Any]:
+    low_year, high_year = clamp_year_range(payload.year_from, payload.year_to)
+    art = JournalArticle.from_dict(payload.article)
+    target_claim = payload.claim_text.strip() or art.title
+    ver = verify_single_article(
+        claim_text=target_claim,
+        article=art,
+        min_score=payload.min_relevance,
+        year_from=low_year,
+        year_to=high_year,
+    )
+    return {
+        "article": ver.article.to_dict(),
+        "relevance_score": ver.relevance_score,
+        "matched_terms": ver.matched_terms,
+        "year_valid": ver.year_valid,
+        "is_relevant": ver.is_relevant,
+        "reason": ver.reason,
+        "in_text_apa": format_in_text_citation(ver.article, style="APA"),
+    }
+
+
 @app.post("/api/py/docx/apply-export")
 def apply_export_endpoint(payload: ApplyExportRequest) -> dict[str, Any]:
     doc = _decode_doc(payload.doc_base64)
@@ -304,6 +403,17 @@ def apply_export_endpoint(payload: ApplyExportRequest) -> dict[str, Any]:
             art, ref_idx = _register_article(cit.article)
             cit_text = format_in_text_citation(art, style=style, index=ref_idx)
             insert_in_text_citation(doc.paragraphs[cit.paragraph_index], cit_text)
+
+    for new_p in payload.new_paragraphs:
+        if not new_p.text.strip():
+            continue
+        new_idx = append_body_paragraph_preserving_style(
+            doc, new_p.text.strip(), insert_before_bibliography=True
+        )
+        if new_p.article is not None:
+            art, ref_idx = _register_article(new_p.article)
+            cit_text = format_in_text_citation(art, style=style, index=ref_idx)
+            insert_in_text_citation(doc.paragraphs[new_idx], cit_text)
 
     bib_entries: list[str] = []
     if unique_articles:

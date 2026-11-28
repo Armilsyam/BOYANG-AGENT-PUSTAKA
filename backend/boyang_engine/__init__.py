@@ -3,6 +3,7 @@
 from boyang_engine.docx_processor import (
     ParagraphInfo,
     append_bibliography_section,
+    append_body_paragraph_preserving_style,
     create_docx_from_text,
     document_to_bytes,
     extract_paragraphs,
@@ -16,6 +17,12 @@ from boyang_engine.humanizer import (
     compute_similarity_metrics,
     detect_language,
     humanize_paragraph,
+)
+from boyang_engine.manual_journal import (
+    ParsedUploadedJournal,
+    parse_bibtex_entries,
+    parse_ris_entries,
+    parse_uploaded_journal,
 )
 from boyang_engine.openalex_api import (
     DEFAULT_INDONESIAN_OAI_ENDPOINTS,
