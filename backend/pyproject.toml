@@ -1,0 +1,18 @@
+[project]
+name = "boyang-agent-pustaka-backend"
+version = "1.0.0"
+description = "FastAPI backend for Boyang Agent Pustaka (DOCX XML processing, humanization, OpenAlex & OAI-PMH 2021-2026)"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115.0",
+    "python-multipart>=0.0.12",
+    "python-docx>=1.1.2",
+    "docxcompose>=1.4.0",
+    "pyalex>=0.15",
+    "requests>=2.32.0",
+    "lxml>=5.2.0",
+    "beautifulsoup4>=4.12.3",
+]
+
+[tool.vercel]
+entrypoint = "main:app"

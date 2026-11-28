@@ -339,3 +339,106 @@ def test_streamlit_dashboard_app_end_to_end(monkeypatch) -> None:
     assert "(Suryani & Pratama, 2024)" in full_text
     assert "Daftar Pustaka" in full_text
 
+
+def test_fastapi_backend_endpoints_and_docx_export(monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+
+    backend_dir = ROOT_DIR / "backend"
+    if str(backend_dir) not in sys.path:
+        sys.path.insert(0, str(backend_dir))
+
+    import main as backend_main
+
+    client = TestClient(backend_main.app)
+
+    health = client.get("/api/py/health")
+    assert health.status_code == 200
+    assert health.json()["status"] == "ok"
+    assert health.json()["year_range"] == [2021, 2026]
+
+    created = client.post(
+        "/api/py/docx/from-text",
+        json={
+            "title": "Kajian Sistem Pustaka",
+            "text": "Penelitian ini bertujuan untuk meningkatkan kualitas sitasi akademik secara signifikan.",
+            "font_name": "Georgia",
+            "font_size_pt": 11,
+        },
+    )
+    assert created.status_code == 200
+    doc_data = created.json()
+    assert doc_data["dominant_font"] == "Georgia"
+    assert len(doc_data["paragraphs"]) >= 2
+
+    humanized = client.post(
+        "/api/py/humanize/offline",
+        json={
+            "text": "Penelitian ini bertujuan untuk meningkatkan kualitas sitasi akademik secara signifikan.",
+            "intensity": "sedang",
+        },
+    )
+    assert humanized.status_code == 200
+    h_data = humanized.json()
+    assert h_data["humanized_text"] != h_data["original_text"]
+
+    sample_article = {
+        "title": "Kualitas Sitasi Akademik di Perguruan Tinggi",
+        "authors": ["Andi Suryani"],
+        "year": 2025,
+        "journal": "Jurnal Ilmu Informasi",
+        "abstract": "Kualitas sitasi akademik dan verifikasi jurnal mutakhir.",
+        "doi": "https://doi.org/10.1234/jii.2025.02",
+        "url": "https://doi.org/10.1234/jii.2025.02",
+        "source_channel": "OpenAlex",
+        "volume": "4",
+        "issue": "1",
+        "pages": "1-12",
+        "cited_by_count": 3,
+        "language": "id",
+        "extra": {},
+    }
+    monkeypatch.setattr(
+        backend_main,
+        "search_journals",
+        lambda **kwargs: {
+            "query": kwargs.get("query", ""),
+            "year_range": [2021, 2026],
+            "count": 1,
+            "articles": [sample_article],
+            "warnings": [],
+        },
+    )
+    searched = client.post(
+        "/api/py/journals/search",
+        json={"query": "kualitas sitasi akademik", "channel": "openalex", "limit": 5},
+    )
+    assert searched.status_code == 200
+    assert searched.json()["results"][0]["is_relevant"] is True
+
+    exported = client.post(
+        "/api/py/docx/download",
+        json={
+            "doc_base64": doc_data["doc_base64"],
+            "paragraph_updates": [
+                {"index": 1, "text": h_data["humanized_text"]}
+            ],
+            "citations": [
+                {"paragraph_index": 1, "article": sample_article}
+            ],
+            "cited_articles": [sample_article],
+            "style": "APA",
+            "append_bibliography": True,
+            "filename": "hasil_uji.docx",
+        },
+    )
+    assert exported.status_code == 200
+    assert (
+        exported.headers["content-type"]
+        == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    )
+    final_doc = load_docx(exported.content)
+    final_text = "\n".join(p.text for p in final_doc.paragraphs)
+    assert "(Suryani, 2025)" in final_text
+    assert "Daftar Pustaka" in final_text
+
+

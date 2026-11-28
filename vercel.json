@@ -1,0 +1,37 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "fluid": true,
+  "services": {
+    "frontend": {
+      "root": "frontend",
+      "bindings": [
+        {
+          "type": "service",
+          "service": "backend",
+          "format": "url",
+          "env": "BACKEND_INTERNAL_URL"
+        }
+      ]
+    },
+    "backend": {
+      "root": "backend",
+      "entrypoint": "main:app",
+      "functions": {
+        "**/*.py": {
+          "maxDuration": 60,
+          "excludeFiles": "{tests/**,__tests__/**,**/*.test.py,**/test_*.py}"
+        }
+      }
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/api/py/(.*)",
+      "destination": { "service": "backend" }
+    },
+    {
+      "source": "/(.*)",
+      "destination": { "service": "frontend" }
+    }
+  ]
+}

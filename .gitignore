@@ -9,10 +9,20 @@ __pycache__/
 .pytest_cache/
 .coverage
 
+# Node / Next.js / Vercel
+node_modules/
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+.vercel/
+*.tsbuildinfo
+next-env.d.ts
+
 # Streamlit & Secrets
 .streamlit/secrets.toml
 .env
 .env.*
+!.env.example
 
 # IDE & OS
 .vscode/
